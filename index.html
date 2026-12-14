@@ -156,15 +156,18 @@ function dayNum(t){const d=new Date(t===undefined?now():t);return Math.floor((Da
 function daysLeft(){const d=new Date(now());const a=Date.UTC(d.getFullYear(),d.getMonth(),d.getDate());const b=Date.UTC(2026,11,20);return Math.round((b-a)/864e5)}
 function load(k,def){try{const v=localStorage.getItem(P+k);return v?JSON.parse(v):def}catch(e){return def}}
 function save(k,v){try{localStorage.setItem(P+k,JSON.stringify(v))}catch(e){toast('無法儲存進度（儲存空間不足或私密瀏覽）')}}
-const DEFAULTS={newPerDay:100,maxIv:10,cyMode:'mix',theme:'auto',font:20,decks:DECKS.map(d=>d.k)};
+const DEFAULTS={newPerDay:1000,maxIv:10,cyMode:'mix',theme:'auto',font:20,decks:DECKS.map(d=>d.k)};
 function migrateSet(set,prev){
   // Old default was 20; bump leftover default installs to 100, but keep a value the user actually chose.
   if(prev && prev.newPerDay===20 && !prev.npdCustom) set.newPerDay=100;
+  // 2026-12-14 新卡優先：每日新卡預設提高到 1000（考前衝刺）。舊預設 20／100 一律提高；使用者自己選過的較小值也一併提高一次，之後仍可在設定改小。
+  if(prev && !prev.npdV3 && !(prev.newPerDay>=1000)) set.newPerDay=1000;
+  if(prev) set.npdV3=1;
   // New deck 學測原題 (gx): add it once to an existing deck selection so it shows up in「全部牌組」.
   if(prev && Array.isArray(prev.decks) && !prev.gxAdded && !prev.decks.includes('gx')) set.decks=['gx'].concat(prev.decks);
   set.gxAdded=1;
   return set}
-function loadSet(){const prev=load('set',null);const set=migrateSet(Object.assign({},DEFAULTS,prev||{}),prev);if(prev && (prev.newPerDay!==set.newPerDay||!prev.gxAdded)) save('set',set);return set}
+function loadSet(){const prev=load('set',null);const set=migrateSet(Object.assign({},DEFAULTS,prev||{}),prev);if(prev && (prev.newPerDay!==set.newPerDay||!prev.gxAdded||!prev.npdV3)) save('set',set);return set}
 let S={srs:load('srs',{}),star:load('star',{}),wrong:load('wrong',{}),log:load('log',{}),set:loadSet(),quiz:load('quiz',[])};
 function persist(){save('srs',S.srs);save('star',S.star);save('wrong',S.wrong);save('log',S.log);save('set',S.set);save('quiz',S.quiz)}
 // ---------- SRS (SM-2 簡化) ----------
@@ -172,11 +175,15 @@ function isExamCard(c){return c.t==='exam'}
 function sid(c,rev){return c.id+(rev?'~r':'')}
 function grade(id,g){ // g:1 不會 2 模糊 3 會了
   const today=dayNum();const st=S.srs[id]||{n:0,ef:2.5,iv:0,due:today,lap:0,seen:0};
-  st.seen++;st.last=today;
+  const prevLast=st.last;st.seen++;st.last=today;
+  // 考前一週：第一次「會了」3 天後、第二次 6 天後才回來，複習量變少，留時間給新卡
   const cap=Math.max(1,Math.min(S.set.maxIv, daysLeft()>1?daysLeft()-1:S.set.maxIv));
-  if(g===1){st.n=0;st.iv=0;st.due=today;st.lap++;st.ef=Math.max(1.3,st.ef-0.2);S.wrong[id.replace('~r','')]=(S.wrong[id.replace('~r','')]||0)+1}
-  else if(g===2){st.ef=Math.max(1.3,st.ef-0.15);st.iv=st.n===0?1:Math.max(1,Math.round(st.iv*1.2));st.n++;st.iv=Math.min(st.iv,cap);st.due=today+st.iv}
-  else{st.n++;st.iv=st.n===1?1:st.n===2?3:Math.max(st.iv+1,Math.round(st.iv*st.ef));st.ef=Math.min(3.0,st.ef+0.1);st.iv=Math.min(st.iv,cap);st.due=today+st.iv}
+  const wasNew=!S.srs[id];
+  if(g===1){st.n=0;st.iv=0;st.lap++;st.ef=Math.max(1.3,st.ef-0.2);S.wrong[id.replace('~r','')]=(S.wrong[id.replace('~r','')]||0)+1;
+    // 不會：當天稍後再出現；若是在之後的日子才複習到（例如隔天），至少隔 1 天，避免每天都被同一批舊卡塞滿
+    st.due=(wasNew||prevLast===undefined||prevLast===today)?today:today+1}
+  else if(g===2){st.ef=Math.max(1.3,st.ef-0.15);st.iv=st.n===0?2:Math.max(2,Math.round(st.iv*1.2));st.n++;st.iv=Math.min(st.iv,cap);st.due=today+st.iv}
+  else{st.n++;st.iv=st.n===1?3:st.n===2?6:Math.max(st.iv+1,Math.round(st.iv*st.ef));st.ef=Math.min(3.0,st.ef+0.1);st.iv=Math.min(st.iv,cap);st.due=today+st.iv}
   S.srs[id]=st;const L=S.log[today]||(S.log[today]={r:0,n:0,ok:0});L.r++;if(st.seen===1)L.n++;if(g===3)L.ok++;
   persist();return st}
 function deckIds(k){const out=[];CARDS.forEach(c=>{if(c.d!==k)return;out.push(sid(c,false));if(k==='cy'&&!isExamCard(c)&&S.set.cyMode!=='fwd')out.push(sid(c,true))});
@@ -196,8 +203,15 @@ function dueIds(keys){const today=dayNum();const due=[];keys.forEach(k=>deckIds(
 function buildQueue(keys){const due=dueIds(keys);
   const mixed=buildNewOnly(keys,newLeft());
   return interleave(due,mixed)}
+const NEW_PER_REVIEW=5; // 新卡優先：每 5 張新卡穿插 1 張複習
 function prio(id){const c=BYID[id.replace('~r','')];return (c.o==='exam'?0:c.o==='zy'?1:2)*1e6+(id.endsWith('~r')?5e5:0)+CARDS.indexOf(c)}
-function interleave(a,b){const out=[];let i=0,j=0;while(i<a.length||j<b.length){for(let k=0;k<3&&i<a.length;k++)out.push(a[i++]);if(j<b.length)out.push(b[j++])}return out}
+function interleave(due,nw){ // 新卡在前：N N N N N R N N N N N R …
+  const out=[];let i=0,j=0;
+  while(i<due.length||j<nw.length){
+    if(j<nw.length){for(let k=0;k<NEW_PER_REVIEW&&j<nw.length;k++)out.push(nw[j++]);if(i<due.length)out.push(due[i++])}
+    else out.push(due[i++]);
+  }
+  return out}
 // ---------- 渲染工具 ----------
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function mark(w,i,L){L=L||1;return esc(w.slice(0,i))+'<u class="t">'+esc(w.slice(i,i+L))+'</u>'+esc(w.slice(i+L))}
@@ -291,14 +305,17 @@ function render(arg){header();const m=$('main');
   else if(VIEW==='settings')m.innerHTML=settingsHtml();
   bindSwipe()}
 function homeHtml(){let tot={due:0,nw:0};const rows=DECKS.map(d=>{const s=deckStats(d.k);tot.due+=s.due;tot.nw+=s.nw;
-  return '<div class="box"><div class="deck"><div class="ic" style="background:'+d.c+'">'+d.i+'</div><div style="min-width:0"><div class="nm">'+d.n+'</div><div class="sub">'+d.d+'</div><div><span class="pill p-due">待複習 '+s.due+'</span><span class="pill p-new">未學 '+s.nw+'</span></div></div><div class="go"><button class="btn sm pri" data-act="study" data-k="'+d.k+'">背</button><button class="btn sm" data-act="quizdeck" data-k="'+d.k+'">測</button></div></div><div class="bar"><i style="width:'+(s.total?100*s.learned/s.total:0)+'%"></i></div><div class="muted" style="margin-top:2px">已學 '+s.learned+' / '+s.total+' 張'+(d.k==='cy'&&S.set.cyMode!=='fwd'?'（含反向卡）':'')+'</div></div>'}).join('');
+  return '<div class="box"><div class="deck"><div class="ic" style="background:'+d.c+'">'+d.i+'</div><div style="min-width:0"><div class="nm">'+d.n+'</div><div class="sub">'+d.d+'</div><div><span class="pill p-due">待複習 '+s.due+'</span><span class="pill p-new">未學 '+s.nw+'</span></div></div><div class="go"><button class="btn sm pri" data-act="study" data-k="'+d.k+'">背</button>'+(s.nw?'<button class="btn sm" data-act="newdeck" data-k="'+d.k+'">新</button>':'')+'<button class="btn sm" data-act="quizdeck" data-k="'+d.k+'">測</button></div></div><div class="bar"><i style="width:'+(s.total?100*s.learned/s.total:0)+'%"></i></div><div class="muted" style="margin-top:2px">已學 '+s.learned+' / '+s.total+' 張'+(d.k==='cy'&&S.set.cyMode!=='fwd'?'（含反向卡）':'')+'</div></div>'}).join('');
   const L=S.log[dayNum()]||{r:0,n:0};const left=newLeft();const learnedN=newToday();
-  const moreBtn=(left===0&&tot.nw>0)?'<button class="btn" style="flex:1" data-act="moreall">再學一批新卡</button>':'';
-  return '<div class="box"><div class="kv"><div><b>'+L.r+'</b><span>今日已複習</span></div><div><b>'+tot.due+'</b><span>待複習</span></div><div><b>'+(left?left:learnedN)+'</b><span>'+(left?'今日新卡額度':'今日已學新卡')+'</span></div></div><div class="row" style="margin-top:10px"><button class="btn pri" style="flex:1" data-act="studyall">開始今日學習（全部牌組）</button>'+moreBtn+'</div><div class="hint">每日新卡上限 '+S.set.newPerDay+' 張，用完後仍可再學一批；可在「設定」調整。待複習不設上限。</div></div>'+rows+'<div class="muted" style="text-align:center;margin:10px 0 0">共 '+CARDS.length+' 張卡・進度只存在這支手機的瀏覽器</div>'}
+  const selNw=unseenIds(selKeys()).length;
+  const moreBtn=selNw>0?'<button class="btn" style="flex:1" data-act="newonly">只學新卡（'+selNw+'）</button>':'';
+  return '<div class="box"><div class="kv"><div><b>'+L.r+'</b><span>今日已複習</span></div><div><b>'+tot.due+'</b><span>待複習</span></div><div><b>'+(left?left:learnedN)+'</b><span>'+(left?'今日新卡額度':'今日已學新卡')+'</span></div></div><div class="row" style="margin-top:10px"><button class="btn pri" style="flex:1" data-act="studyall">開始今日學習（全部牌組）</button>'+moreBtn+'</div><div class="hint">還有 <b>'+tot.nw+'</b> 張沒學過'+(selNw!==tot.nw?'（所選牌組 '+selNw+' 張）':'')+'。目前以新卡優先：大約每 5 張新卡穿插 1 張複習；「只學新卡」只出沒學過的卡。每日新卡上限 '+S.set.newPerDay+' 張，可在「設定」調整。</div></div>'+rows+'<div class="muted" style="text-align:center;margin:10px 0 0">共 '+CARDS.length+' 張卡・進度只存在這支手機的瀏覽器</div>'}
 // ---------- 學習 ----------
 function startStudy(keys,ids,title){const q=ids||buildQueue(keys);SESSION={q:q.slice(),i:0,flipped:false,answered:false,title:title||(keys&&keys.length?keys.map(k=>DN[k].n).join('、'):'學習'),done:0,cnt:{1:0,2:0,3:0},picked:null,again:{},keys:keys||[],mc:null,lastG:null,mcOk:null,snap:null};go('study')}
-function moreBatch(keys){const remain=unseenIds(keys).length;if(!remain)return 0;return Math.min(remain,S.set.newPerDay||100)}
-function startMore(keys,title){const n=moreBatch(keys);if(!n){toast('沒有尚未學習的新卡了');return}startStudy(keys,buildNewOnly(keys,n),(title||'加學新卡')+'（'+n+' 張）')}
+function moreBatch(keys){return unseenIds(keys).length} // 再學新卡：不受每日額度限制，剩下的未學新卡全部排入
+function startMore(keys,title){const n=moreBatch(keys);if(!n){toast('沒有尚未學習的新卡了');return}startStudy(keys,buildNewOnly(keys,n),'只學新卡（'+n+' 張）')}
+function selKeys(){return S.set.decks.length?S.set.decks:DECKS.map(d=>d.k)}
+function startNewOnly(keys){const n=unseenIds(keys).length;if(!n){toast('這些牌組的新卡都學過了');return}startStudy(keys,unseenIds(keys),'只學新卡（'+n+' 張）')}
 function curId(){return SESSION&&SESSION.q[SESSION.i]}
 function isChoiceCard(c,rev){if(c&&c.d==='gx')return true;if(!c||(c.d!=='yi'&&c.d!=='cy'))return false;if(isExamCard(c))return true;return !!pre(c,rev)}
 function makeStudyQ(c,rev){
@@ -322,7 +339,10 @@ function optButtons(q,picked,answered){
 function applyGrade(g){const s=SESSION;if(!s)return;const id=curId();const wid=id.replace('~r','');const today=dayNum();
   s.snap={has:!!S.srs[id],srs:S.srs[id]?Object.assign({},S.srs[id]):null,wrongHas:Object.prototype.hasOwnProperty.call(S.wrong,wid),wrong:S.wrong[wid],log:Object.assign({},S.log[today]||{r:0,n:0,ok:0})};
   grade(id,g);s.cnt[g]++;s.done++;s.lastG=g;
-  if(g===1){s.again[id]=(s.again[id]||0)+1;if(s.again[id]<=3){const pos=Math.min(s.q.length,s.i+10);s.q.splice(pos,0,id)}}}
+  if(g===1){s.again[id]=(s.again[id]||0)+1;if(s.again[id]<=3){requeueAgain(s,id)}}}
+function requeueAgain(s,id){ // 不會：隔至少 25 張（且至少隔一半佇列）再出現；新卡優先時不會擠掉新卡。佇列很短就排到最後
+  const later=s.q.length-s.i;const gap=Math.max(25,Math.ceil(later/2));
+  const pos=Math.min(s.q.length,s.i+gap);s.q.splice(pos,0,id)}
 function nextStudy(){const s=SESSION;if(!s)return;s.i++;s.flipped=false;s.answered=false;s.picked=null;s.mc=null;s.snap=null;s.lastG=null;s.mcOk=null;render();window.scrollTo(0,0)}
 function answerStudy(j){const s=SESSION;if(!s||s.answered)return;const q=getStudyQ();if(!q)return;
   let ok;if(q.multi){const letters=q.letters;const pick=(Array.isArray(j)?j:s.picked||[]).slice().sort((a,b)=>a-b).map(i=>letters[i]).join('');ok=examOk(q.c,pick);s.picked=(Array.isArray(j)?j:s.picked||[]).slice()}
@@ -340,7 +360,7 @@ function overrideFuzzy(){const s=SESSION;if(!s||!s.answered||s.lastG===2||!s.sna
   s.cnt[s.lastG]--;s.done--;applyGrade(2);persist();render()}
 function studyHtml(){const s=SESSION;if(!s)return '';
   if(s.i>=s.q.length){const keys=s.keys||[];const remain=keys.length?unseenIds(keys).length:0;const n=remain?moreBatch(keys):0;
-    return '<div class="box" style="text-align:center"><h2>'+esc(s.title)+'：本輪完成 🎉</h2><div class="kv"><div><b>'+s.cnt[3]+'</b><span>會了</span></div><div><b>'+s.cnt[2]+'</b><span>模糊</span></div><div><b>'+s.cnt[1]+'</b><span>不會</span></div></div><div class="row" style="margin-top:12px;justify-content:center;flex-wrap:wrap"><button class="btn pri" data-act="home">回首頁</button>'+(n?'<button class="btn pri" data-act="morenew">再學 '+n+' 張新卡</button>':'')+'<button class="btn" data-act="quizafter">做個小測驗</button></div>'+(s.q.length===0&&!n?'<p class="muted">目前沒有待複習或新卡。可以到「測驗」練習，或到其他牌組繼續。</p>':(remain?'<p class="muted">今日額度已用完也沒關係，還有 '+remain+' 張未學，可以再學一批新卡，不必反覆同一批。</p>':''))+'</div>'}
+    return '<div class="box" style="text-align:center"><h2>'+esc(s.title)+'：本輪完成 🎉</h2><div class="kv"><div><b>'+s.cnt[3]+'</b><span>會了</span></div><div><b>'+s.cnt[2]+'</b><span>模糊</span></div><div><b>'+s.cnt[1]+'</b><span>不會</span></div></div><div class="row" style="margin-top:12px;justify-content:center;flex-wrap:wrap"><button class="btn pri" data-act="home">回首頁</button>'+(n?'<button class="btn pri" data-act="morenew">只學新卡（剩 '+n+' 張）</button>':'')+'<button class="btn" data-act="quizafter">做個小測驗</button></div>'+(s.q.length===0&&!n?'<p class="muted">目前沒有待複習或新卡。可以到「測驗」練習，或到其他牌組繼續。</p>':(remain?'<p class="muted">今日額度已用完也沒關係，還有 '+remain+' 張未學，可以再學一批新卡，不必反覆同一批。</p>':''))+'</div>'}
   const id=curId();const rev=id.endsWith('~r');const c=BYID[id.replace('~r','')];const st=S.srs[id];
   const tag=DN[c.d].n+(c.d==='gx'?(c.cat?'・'+c.cat:''):(isExamCard(c)?'・考古原題':''))+(rev?'・反向':'')+(st?'':'・新卡');
   const foot='<div class="row" style="justify-content:space-between;margin-top:10px"><button class="btn sm" data-act="home">結束</button><span class="muted">會了 '+s.cnt[3]+'・模糊 '+s.cnt[2]+'・不會 '+s.cnt[1]+'</span></div>';
@@ -369,10 +389,10 @@ function studyHtml(){const s=SESSION;if(!s)return '';
   return '<div class="prog">'+esc(s.title)+'　'+(s.i+1)+' / '+s.q.length+'</div><div class="fc-wrap"><div class="fc'+(s.flipped?' flipped':'')+'" id="fc" data-id="'+id+'"><div class="face front"><div class="tagline"><span>'+tag+'</span><button class="star'+(S.star[c.id]?' on':'')+'" data-act="star" data-id="'+c.id+'">★</button></div>'+front(c,rev)+srcHtml(c)+'</div><div class="face back"><div class="tagline"><span>'+tag+'</span><button class="star'+(S.star[c.id]?' on':'')+'" data-act="star" data-id="'+c.id+'">★</button></div>'+back(c,rev)+srcHtml(c)+'</div></div></div>'+
   (s.flipped?'<div class="grade"><button class="g1" data-g="1">不會<small>今天再來</small></button><button class="g2" data-g="2">模糊<small>'+ivLabel(id,2)+'</small></button><button class="g3" data-g="3">會了<small>'+ivLabel(id,3)+'</small></button></div><div class="hint">← 左滑＝不會　右滑＝會了 →</div>':'<button class="btn pri" style="width:100%;padding:14px" data-act="flip">翻面看答案</button><div class="hint">也可以直接點卡片翻面</div>')+
   foot}
-function ivLabel(id,g){const st=Object.assign({n:0,ef:2.5,iv:0},S.srs[id]||{});const cap=Math.max(1,Math.min(S.set.maxIv,daysLeft()>1?daysLeft()-1:S.set.maxIv));let iv;if(g===2)iv=st.n===0?1:Math.max(1,Math.round(st.iv*1.2));else iv=st.n===0?1:st.n===1?3:Math.max(st.iv+1,Math.round(st.iv*st.ef));return Math.min(iv,cap)+' 天後'}
+function ivLabel(id,g){const st=Object.assign({n:0,ef:2.5,iv:0},S.srs[id]||{});const cap=Math.max(1,Math.min(S.set.maxIv,daysLeft()>1?daysLeft()-1:S.set.maxIv));let iv;if(g===2)iv=st.n===0?2:Math.max(2,Math.round(st.iv*1.2));else iv=st.n===0?3:st.n===1?6:Math.max(st.iv+1,Math.round(st.iv*st.ef));return Math.min(iv,cap)+' 天後'}
 function flip(){if(!SESSION||SESSION.flipped)return;SESSION.flipped=true;render();const f=$('#fc');if(f){f.classList.add('anim')}}
 function doGrade(g){const s=SESSION;if(!s||!s.flipped)return;const id=curId();grade(id,g);s.cnt[g]++;s.done++;
-  if(g===1){s.again[id]=(s.again[id]||0)+1;if(s.again[id]<=3){const pos=Math.min(s.q.length,s.i+10);s.q.splice(pos,0,id)}}
+  if(g===1){s.again[id]=(s.again[id]||0)+1;if(s.again[id]<=3){requeueAgain(s,id)}}
   s.i++;s.flipped=false;s.picked=null;render()}
 function star(id){if(S.star[id])delete S.star[id];else S.star[id]=1;persist();document.querySelectorAll('.star[data-id="'+id+'"]').forEach(b=>b.classList.toggle('on',!!S.star[id]))}
 function bindSwipe(){const f=$('#fc');if(!f||f.classList.contains('choice-card')||!f.classList.contains('fc'))return;let x0=null,y0=null,t0=0;
@@ -473,7 +493,7 @@ function statsHtml(){const today=dayNum();let days=[];for(let k=6;k>=0;k--){cons
   '<div class="box"><div class="kv"><div><b>'+streak+'</b><span>連續學習天數</span></div><div><b>'+all.r+'</b><span>累計翻卡</span></div><div><b>'+(all.r?Math.round(100*all.ok/all.r):0)+'%</b><span>答「會了」比例</span></div></div><h2 style="margin-top:12px">最近 7 天複習量</h2><div class="chart">'+days.map(d=>'<div style="height:'+(100*d.r/mx)+'%"><em>'+(d.r||'')+'</em><span>'+d.lab+'</span></div>').join('')+'</div><div style="height:16px"></div></div><div class="box"><h2>各牌組進度</h2>'+rows+'</div>'+quizHist()}
 // ---------- 設定 ----------
 function settingsHtml(){const s=S.set;return '<div class="box"><h2>設定</h2>'+
- '<div class="muted">每日新卡數</div><div class="seg">'+[20,50,100,150,200].map(v=>'<button class="'+(s.newPerDay===v?'on':'')+'" data-act="set" data-k="newPerDay" data-v="'+v+'">'+v+'</button>').join('')+'</div>'+
+ '<div class="muted">每日新卡數</div><div class="seg">'+[50,100,300,500,1000].map(v=>'<button class="'+(s.newPerDay===v?'on':'')+'" data-act="set" data-k="newPerDay" data-v="'+v+'">'+v+'</button>').join('')+'</div>'+
  '<div class="row" style="margin-top:8px;align-items:center;gap:8px"><span class="muted">自訂</span><input class="npdin" id="npd" type="number" min="1" max="500" step="1" value="'+s.newPerDay+'" inputmode="numeric"><span class="muted">張／天（複習卡不設上限）</span></div>'+
  '<div class="muted" style="margin-top:10px">最長複習間隔（考前建議 7–10 天）</div><div class="seg">'+[5,7,10,21].map(v=>'<button class="'+(s.maxIv===v?'on':'')+'" data-act="set" data-k="maxIv" data-v="'+v+'">'+v+' 天</button>').join('')+'</div>'+
  '<div class="muted" style="margin-top:10px">成語卡方向</div><div class="seg">'+[['fwd','成語→釋義'],['rev','釋義→成語'],['mix','兩種都背']].map(v=>'<button class="'+(s.cyMode===v[0]?'on':'')+'" data-act="set" data-k="cyMode" data-v="'+v[0]+'">'+v[1]+'</button>').join('')+'</div>'+
@@ -520,7 +540,9 @@ document.addEventListener('click',e=>{const al=e.target.closest('a.src-link');if
   case 'examcheck':{const box=t.previousElementSibling;const c=BYID[box.dataset.exam];const pick=[...box.querySelectorAll('.opt.on')].map(b=>b.dataset.pick).join('');if(!pick){toast('請先選答案');return}flipWithPick(c,pick);break}
   case 'set':S.set[k]=isNaN(+v)?v:+v;if(k==='newPerDay')S.set.npdCustom=true;persist();setTheme();render();break;
   case 'morenew':startMore(SESSION&&SESSION.keys&&SESSION.keys.length?SESSION.keys:(S.set.decks.length?S.set.decks:DECKS.map(d=>d.k)),SESSION&&SESSION.title);break;
-  case 'moreall':startMore(S.set.decks.length?S.set.decks:DECKS.map(d=>d.k),'加學新卡');break;
+  case 'moreall':startMore(selKeys(),'加學新卡');break;
+  case 'newonly':startNewOnly(selKeys());break;
+  case 'newdeck':startNewOnly([k]);break;
   case 'export':{const code=exportCode();if(navigator.clipboard)navigator.clipboard.writeText(code).then(()=>toast('已複製備份碼'),()=>prompt('請複製以下備份碼',code));else prompt('請複製以下備份碼',code);break}
   case 'import':{const code=prompt('貼上備份碼');if(code){try{importCode(code);toast('匯入完成');render()}catch(err){toast('備份碼格式不正確')}}break}
   case 'reset':if(confirm('確定清除所有學習進度、錯題本和收藏？此動作無法復原。')){S.srs={};S.star={};S.wrong={};S.log={};S.quiz=[];persist();toast('已清除');render()}break;
